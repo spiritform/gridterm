@@ -389,11 +389,19 @@ async function mountTerminal(col, colEl, bodyEl) {
   });
   const fit = new FitAddon();
   const unicode11 = new Unicode11Addon();
-  const webLinks = new WebLinksAddon((event, uri) => {
+  const openLink = (event, uri) => {
     if (event.ctrlKey || event.metaKey || event.button === 1) {
-      invoke('plugin:opener|open_url', { url: uri }).catch(() => {});
+      invoke('plugin:opener|open_url', { url: uri })
+        .catch((err) => console.error('open_url failed:', uri, err));
     }
-  });
+  };
+  const showLinkHint = (_event, uri) => { bodyEl.title = `${uri}\nCtrl+click to open`; };
+  const hideLinkHint = () => bodyEl.removeAttribute('title');
+  // Plain-text URLs go through the addon; OSC 8 hyperlinks (claude-code emits
+  // these) need linkHandler, else xterm falls back to confirm() + window.open(),
+  // which doesn't open anything in the Tauri webview.
+  const webLinks = new WebLinksAddon(openLink, { hover: showLinkHint, leave: hideLinkHint });
+  term.options.linkHandler = { activate: openLink, hover: showLinkHint, leave: hideLinkHint };
   term.loadAddon(fit);
   term.loadAddon(unicode11);
   term.loadAddon(webLinks);
