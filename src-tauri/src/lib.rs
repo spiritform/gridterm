@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::sync::Mutex;
 use std::time::Duration;
-use sysinfo::{Pid, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 struct PtyHandle {
@@ -50,6 +50,10 @@ fn spawn_pty(
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    // If gridterm was started from Windows Terminal every column would inherit
+    // the same session id, and `hermes --continue` would treat them all as one
+    // terminal and resume the same chat in each.
+    cmd.env_remove("WT_SESSION");
     if cfg!(windows) && shell_cmd.to_lowercase().contains("cmd") {
         cmd.env("PROMPT", "$e]9;9;$P$e\\$P$G");
     }
@@ -195,6 +199,46 @@ fn read_clipboard_text() -> Result<String, String> {
     }
 }
 
+// (CLI name, npm package dir when it runs as a script under node).
+const KNOWN_CLIS: &[(&str, &str)] = &[
+    ("claude", "claude-code"),
+    ("hermes", "hermes-agent"),
+    ("codex", "codex"),
+    ("gemini", "gemini-cli"),
+    ("grok", "grok-cli"),
+    ("aider", "aider"),
+    ("q", "q"),
+];
+
+fn file_stem(path: &str) -> &str {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem)
+}
+
+// Which known CLI a process is, if any. Matches the executable, or the script
+// a runtime is executing, rather than searching the whole command line: folders
+// like H:\claudecode-projects show up in the arguments of unrelated processes.
+fn detect_cli(name: &str, args: &[String]) -> Option<&'static str> {
+    let exe = file_stem(name);
+    if let Some((cli, _)) = KNOWN_CLIS.iter().find(|(cli, _)| *cli == exe) {
+        return Some(cli);
+    }
+    if !(matches!(exe, "node" | "bun" | "deno") || exe.starts_with("python")) {
+        return None;
+    }
+    let script = args.iter().skip(1).find(|a| !a.starts_with('-'))?;
+    let stem = file_stem(script);
+    KNOWN_CLIS
+        .iter()
+        .find(|(cli, pkg)| {
+            *cli == stem
+                || script
+                    .split_once("node_modules")
+                    .is_some_and(|(_, rest)| rest.split(['\\', '/']).any(|part| part == *pkg))
+        })
+        .map(|(cli, _)| *cli)
+}
+
 fn descendant_status(sys: &System, root: Pid) -> &'static str {
     let mut queue = vec![root];
     let mut seen: HashSet<Pid> = HashSet::new();
@@ -203,15 +247,13 @@ fn descendant_status(sys: &System, root: Pid) -> &'static str {
         for (_, p) in sys.processes() {
             if p.parent() == Some(pid) && seen.insert(p.pid()) {
                 let name = p.name().to_string_lossy().to_lowercase();
-                let cmdline: String = p
+                let args: Vec<String> = p
                     .cmd()
                     .iter()
                     .map(|s| s.to_string_lossy().to_lowercase())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let hay = format!("{} {}", name, cmdline);
-                if hay.contains("claude") {
-                    return "claude";
+                    .collect();
+                if let Some(cli) = detect_cli(&name, &args) {
+                    return cli;
                 }
                 queue.push(p.pid());
             }
@@ -220,13 +262,23 @@ fn descendant_status(sys: &System, root: Pid) -> &'static str {
     "shell"
 }
 
+// Not refresh_all(): that never drops exited processes, so a column would look
+// like it was still running the first CLI launched in it.
+fn refresh_processes(sys: &mut System) {
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new().with_cmd(UpdateKind::OnlyIfNotSet),
+    );
+}
+
 fn start_status_poller(app: AppHandle) {
     std::thread::spawn(move || {
         let mut sys = System::new();
         let mut last: HashMap<String, String> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_millis(1500));
-            sys.refresh_all();
+            refresh_processes(&mut sys);
             let ids_pids: Vec<(String, u32)> = {
                 let state = app.state::<PtyState>();
                 let map = state.0.lock().unwrap();
@@ -259,4 +311,58 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{detect_cli, refresh_processes};
+    use sysinfo::{Pid, System};
+
+    fn detect(name: &str, args: &[&str]) -> Option<&'static str> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        detect_cli(name, &args)
+    }
+
+    #[test]
+    fn detects_native_and_script_clis() {
+        assert_eq!(detect("hermes.exe", &["hermes"]), Some("hermes"));
+        assert_eq!(detect("claude.exe", &["claude", "--continue"]), Some("claude"));
+        assert_eq!(
+            detect("python.exe", &["python.exe", r"c:\pkg\bin\hermes.exe", "chat"]),
+            Some("hermes")
+        );
+        assert_eq!(
+            detect("node.exe", &["node", r"c:\npm\node_modules\@google\gemini-cli\dist\index.js"]),
+            Some("gemini")
+        );
+        assert_eq!(
+            detect("node.exe", &["node", r"c:\npm\node_modules\@anthropic-ai\claude-code\cli.js"]),
+            Some("claude")
+        );
+    }
+
+    #[test]
+    fn forgets_exited_processes() {
+        let shell = if cfg!(windows) { "cmd.exe" } else { "cat" };
+        let mut child = std::process::Command::new(shell)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_u32(child.id());
+        let mut sys = System::new();
+        refresh_processes(&mut sys);
+        assert!(sys.process(pid).is_some());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(child);
+        refresh_processes(&mut sys);
+        assert!(sys.process(pid).is_none());
+    }
+
+    #[test]
+    fn ignores_cli_names_in_folder_paths() {
+        assert_eq!(detect("node.exe", &["node", r"h:\claudecode-projects\app\server.js"]), None);
+        assert_eq!(detect("git.exe", &["git", "-c", r"h:\claudecode-projects\hermes"]), None);
+    }
 }

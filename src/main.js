@@ -53,7 +53,9 @@ function applyColorFromInput(type, slotIdx, hex) {
   }
 }
 
-const DEFAULT_AUTO_CLI = 'claude';
+// Command the power button types into the shell, run exactly as written, so
+// any CLI (and any flags) works.
+const DEFAULT_AUTO_CLI = 'claude --continue';
 function loadSlotAutoCli(slotIdx) {
   const raw = localStorage.getItem(`gridterm.autoCli.${slotIdx}`);
   return raw === null ? DEFAULT_AUTO_CLI : raw;
@@ -64,20 +66,9 @@ function saveSlotAutoCli(slotIdx, cmd) {
 }
 
 // CLIs we recognize when the user types them at the shell prompt. Typing any
-// of these updates the slot's auto-CLI so the next power-on resumes the same
+// of these updates the slot's auto-CLI so the next power-on launches the same
 // tool. Only the CLI name is matched (first whitespace-separated token).
-const KNOWN_CLIS = new Set(['claude', 'grok', 'codex', 'gemini', 'q', 'aider']);
-// Per-CLI resume invocation used by the power button. If a CLI isn't listed
-// here, we just run its bare name.
-const CLI_RESUME_FLAGS = {
-  claude: '--continue',
-};
-function resumeCmdFor(cmd) {
-  const name = (cmd || '').trim().split(/\s+/)[0];
-  if (!name) return '';
-  const flag = CLI_RESUME_FLAGS[name];
-  return flag ? `${name} ${flag}` : name;
-}
+const KNOWN_CLIS = new Set(['claude', 'hermes', 'grok', 'codex', 'gemini', 'q', 'aider']);
 
 const DEFAULT_DIM_INACTIVE = true;
 function loadDimInactive() {
@@ -535,17 +526,19 @@ async function mountTerminal(col, colEl, bodyEl) {
   const ro = new ResizeObserver(scheduleRefit);
   ro.observe(bodyEl);
 
+  let altTail = '';
   await listen(`pty-data-${col.id}`, (e) => {
     term.write(e.payload);
     // Alt-screen enter/exit is a reliable signal that a TUI (claude, vim, etc.)
     // is running, independent of the sysinfo child-process walk which can miss
     // Windows process trees. Feeds the power button's running state.
-    const data = e.payload;
-    if (data.includes('\x1b[?1049h') || data.includes('\x1b[?47h')) {
-      col._altScreen = true;
-      col._syncPower?.();
-    } else if (data.includes('\x1b[?1049l') || data.includes('\x1b[?47l')) {
-      col._altScreen = false;
+    // The last switch wins, and the tail carries over a sequence that got split
+    // across two PTY reads.
+    const data = altTail + e.payload;
+    altTail = data.slice(-7);
+    const last = data.match(/\x1b\[\?(?:1049|47)[hl]/g)?.pop();
+    if (last) {
+      col._altScreen = last.endsWith('h');
       col._syncPower?.();
     }
   });
@@ -553,7 +546,7 @@ async function mountTerminal(col, colEl, bodyEl) {
   await listen(`pty-close-${col.id}`, () => {
     term.write('\r\n\x1b[90m[process exited]\x1b[0m\r\n');
     col._altScreen = false;
-    col._claudeIntent = false;
+    col._cliIntent = false;
     col._syncPower?.();
   });
 
@@ -561,8 +554,8 @@ async function mountTerminal(col, colEl, bodyEl) {
   const badgeEl = colEl.querySelector('.badge');
   await listen(`pty-status-${col.id}`, (e) => {
     const status = e.payload;
-    if (status === 'claude') {
-      if (cliEl) cliEl.textContent = 'claude-code';
+    if (status !== 'shell') {
+      if (cliEl) cliEl.textContent = status === 'claude' ? 'claude-code' : status;
       if (badgeEl) {
         badgeEl.textContent = 'running';
         badgeEl.classList.add('badge-active');
@@ -580,22 +573,27 @@ async function mountTerminal(col, colEl, bodyEl) {
         }
       }
     } else {
+      // The CLI exited on its own (/exit, crash), so release the power button.
+      // Also covers a CLI that died without leaving the alt screen.
+      col._altScreen = false;
+      col._cliIntent = false;
       if (cliEl) cliEl.textContent = col.cli;
       if (badgeEl) {
         badgeEl.textContent = col.badge;
         badgeEl.classList.remove('badge-active');
       }
     }
+    col._syncPower?.();
   });
 
-  // Sniff commands typed at the shell prompt so the power button can resume
-  // whatever CLI the user just launched (claude, grok, codex, ...). Only runs
-  // while cmd.exe is on the main screen — once a TUI switches to alt-screen,
-  // its keystrokes are its own concern.
+  // Sniff commands typed at the shell prompt so the power button can relaunch
+  // whatever CLI the user just ran (claude, hermes, codex, ...). Skipped while
+  // a CLI is running: some (hermes, claude) stay on the main screen, and a chat
+  // message starting with "claude" isn't a launch.
   let inputBuf = '';
   term.onData((data) => {
     invoke('write_pty', { id: col.id, data });
-    if (col._altScreen) { inputBuf = ''; return; }
+    if (col._altScreen || badgeEl?.classList.contains('badge-active')) { inputBuf = ''; return; }
     for (const ch of data) {
       const code = ch.charCodeAt(0);
       if (ch === '\r' || ch === '\n') {
@@ -604,7 +602,11 @@ async function mountTerminal(col, colEl, bodyEl) {
         if (!line) continue;
         const name = line.split(/\s+/)[0].toLowerCase();
         if (KNOWN_CLIS.has(name) && typeof col.slotIdx === 'number') {
-          saveSlotAutoCli(col.slotIdx, name);
+          // Same tool already configured: keep the user's flags.
+          const current = loadSlotAutoCli(col.slotIdx).trim().split(/\s+/)[0].toLowerCase();
+          if (current !== name) {
+            saveSlotAutoCli(col.slotIdx, name === 'claude' ? DEFAULT_AUTO_CLI : name);
+          }
           col._syncPower?.();
         }
       } else if (code === 0x7f || code === 0x08) {
@@ -648,7 +650,7 @@ async function mountTerminal(col, colEl, bodyEl) {
     const isRunningNow = () =>
       (badgeEl && badgeEl.classList.contains('badge-active')) ||
       col._altScreen === true ||
-      col._claudeIntent === true;
+      col._cliIntent === true;
     powerBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       if (powerBtn.dataset.stopping === '1') return;
@@ -660,30 +662,27 @@ async function mountTerminal(col, colEl, bodyEl) {
         invoke('write_pty', { id: col.id, data: '\x03' });
         setTimeout(() => {
           invoke('write_pty', { id: col.id, data: '\x03' });
-          if (badgeEl) {
-            badgeEl.textContent = col.badge;
-            badgeEl.classList.remove('badge-active');
-          }
-          if (cliEl) cliEl.textContent = col.cli;
-          col._claudeIntent = false;
+          // The badge clears when the poller sees the CLI is really gone. Until
+          // then it may still be alive (busy, or clearing a draft), and showing
+          // "stopped" would let the next click type a launch command into it.
+          col._cliIntent = false;
           delete powerBtn.dataset.stopping;
           col._syncPower?.();
         }, 250);
       } else {
-        const cmd = typeof col.slotIdx === 'number' ? loadSlotAutoCli(col.slotIdx) : DEFAULT_AUTO_CLI;
+        const cmd = (typeof col.slotIdx === 'number' ? loadSlotAutoCli(col.slotIdx) : DEFAULT_AUTO_CLI).trim();
         if (!cmd) return;
-        // Resume in the folder currently shown in the header — cd first in case
-        // the shell has drifted, then continue the most recent claude session.
+        // Launch in the folder currently shown in the header — cd first in case
+        // the shell has drifted.
         const currentCwd = (cwdEl?.title || cwdEl?.textContent || '').trim();
         if (currentCwd) {
           invoke('write_pty', { id: col.id, data: `cd /d "${currentCwd}"\r` });
         }
-        const resumeCmd = resumeCmdFor(cmd);
-        invoke('write_pty', { id: col.id, data: resumeCmd + '\r' });
-        // Snap to the live prompt so the user sees claude spin up even if they'd
+        invoke('write_pty', { id: col.id, data: cmd + '\r' });
+        // Snap to the live prompt so the user sees the CLI spin up even if they'd
         // scrolled up in the previous session's history.
         try { term.scrollToBottom(); } catch (_) {}
-        col._claudeIntent = true;
+        col._cliIntent = true;
         col._syncPower?.();
       }
     });
